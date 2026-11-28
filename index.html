@@ -3373,6 +3373,23 @@ const EXPERT_ERRORS = {
   refused: "This request couldn't be answered. Please rephrase it.",
   images_unavailable: "Images can't be analyzed in this view. Upload a text-based PDF, Excel or CSV instead."
 };
+/* ================= Bank statement check with code execution ================= */
+// Sends the original PDF to /api/analyze-statement, where Claude runs Python on the file
+// (recalculates every balance, reads metadata and edit history), like Claude.ai does.
+const STATEMENT_MAX_MB = 3;   // Vercel accepts about 4.5 MB per request; base64 adds about a third
+async function statementCheck(blob, fileName, q, signal){
+  if(blob.size > STATEMENT_MAX_MB * 1024 * 1024) throw new Error("file larger than " + STATEMENT_MAX_MB + " MB");
+  const fileBase64 = await blobToB64(blob);
+  const res = await fetch("/api/analyze-statement", {
+    method: "POST", headers: {"Content-Type": "application/json"}, signal,
+    body: JSON.stringify({fileBase64, fileName, question: q})
+  });
+  const raw = await res.text(); let d;
+  try{ d = JSON.parse(raw); }catch(e){ throw new Error("server returned status " + res.status); }
+  if(!res.ok) throw new Error(d.error || ("status " + res.status));
+  if(!d.reply) throw new Error("empty reply");
+  return d.reply;
+}
 function startExpert(cid, q, attached){
   const c = chatById(cid);
   busy = true; busyChat = cid; liveStage = 1; liveExpert = {text:"", status:"Analyzing your request"};
@@ -3401,6 +3418,22 @@ function startExpert(cid, q, attached){
     const used = new Map();   // policy documents consulted
     const docs = expertDocs(q, attached);
     const verify = VERIFY_RE.test(expandKhmer(q));
+    // Bank statement PDF + fraud/verification question: full check with code execution first
+    const pdfRec = verify && docs.recs.find(r => extOf(r.name) === "pdf" && fileBlobs.get(r.id));
+    if(pdfRec){
+      liveExpert.status = "Recalculating every balance and checking the file's edit history (this can take 1–3 minutes)";
+      const lvS = $("#live"); if(lvS && view==="chat" && currentChat===cid) lvS.innerHTML = liveHtml();
+      expertCtl = new AbortController();
+      try{
+        const reply = await statementCheck(fileBlobs.get(pdfRec.id), pdfRec.name, q, expertCtl.signal);
+        finish(reply, {audit: "statement check with code execution: " + pdfRec.name});
+        return;
+      }catch(e){
+        if(e && e.name === "AbortError"){ finish("_(Stopped.)_", {audit:"stopped"}); return; }
+        console.warn("Statement check failed, using the standard analysis instead:", e && e.message);
+        liveExpert.status = "Examining documents, metadata and fonts";
+      }
+    }
     if(verify){ liveExpert.status = "Examining documents, metadata and fonts"; const lv0 = $("#live"); if(lv0 && view==="chat" && currentChat===cid) lv0.innerHTML = liveHtml(); }
     const evidence = verify && docs.recs.length ? await verificationEvidence(docs.recs, q) : "";
     const images = await expertImages(docs.recs, verify);
